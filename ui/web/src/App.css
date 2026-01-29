@@ -62,6 +62,38 @@ main {
   min-width: 0;
 }
 
+.pane-slot {
+  position: relative;
+  display: flex;
+  min-height: 0;
+}
+
+.pane-slot-filters {
+  flex: 0 0 auto;
+}
+
+.pane-slot-details {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.pane-slot.collapsed {
+  flex: 0 0 18px;
+}
+
+/* Reserve space so tabs can protrude without covering other content */
+.pane-slot-filters:not(.collapsed) {
+  margin-right: 18px;
+}
+
+.pane-slot-details:not(.collapsed) {
+  margin-left: 18px;
+}
+
+.pane {
+  position: relative;
+}
+
 aside {
   width: 260px;
   border-right: 1px solid var(--border);
@@ -391,6 +423,78 @@ button:hover {
   border-radius: 6px;
   border: 1px solid var(--border);
   min-width: 0;
+}
+
+.pane-slot-details .detail-panel {
+  width: 380px;
+  flex: 0 0 auto;
+}
+
+.pane-tab {
+  font: inherit;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: #1a1a1a;
+  color: var(--muted);
+  padding: 0.15rem 0.25rem;
+  cursor: pointer;
+  font-size: 0.75rem;
+  line-height: 1;
+}
+
+.pane-tab:hover {
+  background: #222;
+  color: var(--text);
+}
+
+/* Small "tab" that sticks out of a pane edge */
+.pane-tab-left,
+.pane-tab-right {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 5;
+  width: 18px;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.pane-tab-left {
+  left: -18px; /* fully outside the pane edge */
+  border-top-left-radius: 6px;
+  border-bottom-left-radius: 6px;
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.pane-tab-right {
+  right: -18px; /* fully outside the pane edge */
+  border-top-right-radius: 6px;
+  border-bottom-right-radius: 6px;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
+
+/* When a pane is collapsed, show a standalone tab */
+.pane-tab-collapsed {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 18px;
+  height: 34px;
+  padding: 0;
+}
+
+/* Keep collapsed tabs inside the visible gutter */
+.pane-slot.collapsed .pane-tab-left.pane-tab-collapsed {
+  left: 0;
+}
+
+.pane-slot.collapsed .pane-tab-right.pane-tab-collapsed {
+  right: 0;
 }
 
 .detail-header {

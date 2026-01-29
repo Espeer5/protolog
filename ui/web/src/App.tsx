@@ -26,6 +26,8 @@ function App() {
 
   // UI state
   const [mode, setMode] = useState<Mode>('live')
+  const [showFilters, setShowFilters] = useState(true)
+  const [showDetails, setShowDetails] = useState(true)
   const [startTime, setStartTime] = useState<string>(() => {
     // default: last 15 minutes
     const d = new Date(Date.now() - 15 * 60 * 1000)
@@ -113,11 +115,19 @@ function App() {
   }, [topicFilter, hostFilter, levelFilter, typeFilter, serviceFilter])
 
   useEffect(() => {
+    // Wipe current view any time we switch modes.
+    setLogs([])
+    setSelectedLog(null)
+    setHasNewLogs(false)
+
+    // Reset history pagination when entering history mode.
     if (mode === 'history') {
-      setLogs([])
       setHistoryCursor('')
-      setSelectedLog(null)
       fetchHistoryPage(true)
+    } else {
+      setHistoryCursor('')
+      setHistoryHasMore(false)
+      setHistoryLoading(false)
     }
   }, [mode])
 
@@ -247,6 +257,26 @@ function App() {
     fetchTopics()
   }, [])
 
+  // Keyboard shortcuts
+  // - Ctrl+F: toggle Filters pane (overrides browser find)
+  // - Ctrl+D: toggle Details pane
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (!e.ctrlKey) return
+      const key = e.key.toLowerCase()
+      if (key === 'f') {
+        e.preventDefault()
+        setShowFilters((v) => !v)
+      } else if (key === 'd') {
+        e.preventDefault()
+        setShowDetails((v) => !v)
+      }
+    }
+
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
   // --- Controls ---
 
   function togglePaused() {
@@ -321,125 +351,150 @@ function App() {
       </header>
 
       <main>
-        <aside>
-          <div className="aside-header">
-            <h2>Filters</h2>
-            <button onClick={fetchTopics}>Refresh</button>
-          </div>
+        <div className={`pane-slot pane-slot-filters ${showFilters ? '' : 'collapsed'}`}>
+          {showFilters ? (
+            <>
+              <aside className="pane">
+              <div className="aside-header">
+                <h2>Filters</h2>
+                <button onClick={fetchTopics}>Refresh</button>
+              </div>
 
-          <div className="filter-section">
-            <div className="filter-title">Topics</div>
-            <ul className="filter-list">
-              {topicOptions.map((t) => (
-                <li key={t}>
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={topicFilter.includes(t)}
-                      onChange={() =>
-                        toggleValue(t, topicFilter, setTopicFilter)
-                      }
-                    />
-                    <span className="filter-label-text">{t}</span>
-                  </label>
-                </li>
-              ))}
-              {topicOptions.length === 0 && (
-                <li className="empty">No topics yet</li>
-              )}
-            </ul>
-          </div>
+              <div className="filter-section">
+                <div className="filter-title">Topics</div>
+                <ul className="filter-list">
+                  {topicOptions.map((t) => (
+                    <li key={t}>
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={topicFilter.includes(t)}
+                          onChange={() =>
+                            toggleValue(t, topicFilter, setTopicFilter)
+                          }
+                        />
+                        <span className="filter-label-text">{t}</span>
+                      </label>
+                    </li>
+                  ))}
+                  {topicOptions.length === 0 && (
+                    <li className="empty">No topics yet</li>
+                  )}
+                </ul>
+              </div>
 
-          <div className="filter-section">
-            <div className="filter-title">Hosts</div>
-            <ul className="filter-list">
-              {hostOptions.map((h) => (
-                <li key={h}>
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={hostFilter.includes(h)}
-                      onChange={() =>
-                        toggleValue(h, hostFilter, setHostFilter)
-                      }
-                    />
-                    <span className="filter-label-text">{h}</span>
-                  </label>
-                </li>
-              ))}
-              {hostOptions.length === 0 && (
-                <li className="empty">No hosts yet</li>
-              )}
-            </ul>
-          </div>
+              <div className="filter-section">
+                <div className="filter-title">Hosts</div>
+                <ul className="filter-list">
+                  {hostOptions.map((h) => (
+                    <li key={h}>
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={hostFilter.includes(h)}
+                          onChange={() =>
+                            toggleValue(h, hostFilter, setHostFilter)
+                          }
+                        />
+                        <span className="filter-label-text">{h}</span>
+                      </label>
+                    </li>
+                  ))}
+                  {hostOptions.length === 0 && (
+                    <li className="empty">No hosts yet</li>
+                  )}
+                </ul>
+              </div>
 
-          <div className="filter-section">
-            <div className="filter-title">Services</div>
-            <ul className="filter-list">
-              {serviceOptions.map((s) => (
-                <li key={s}>
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={serviceFilter.includes(s)}
-                      onChange={() => toggleValue(s, serviceFilter, setServiceFilter)}
-                    />
-                    <span className="filter-label-text">{s}</span>
-                  </label>
-                </li>
-              ))}
-              {serviceOptions.length === 0 && (
-                <li className="empty">No services yet</li>
-              )}
-            </ul>
-          </div>
+              <div className="filter-section">
+                <div className="filter-title">Services</div>
+                <ul className="filter-list">
+                  {serviceOptions.map((s) => (
+                    <li key={s}>
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={serviceFilter.includes(s)}
+                          onChange={() =>
+                            toggleValue(s, serviceFilter, setServiceFilter)
+                          }
+                        />
+                        <span className="filter-label-text">{s}</span>
+                      </label>
+                    </li>
+                  ))}
+                  {serviceOptions.length === 0 && (
+                    <li className="empty">No services yet</li>
+                  )}
+                </ul>
+              </div>
 
-          <div className="filter-section">
-            <div className="filter-title">Levels</div>
-            <ul className="filter-list">
-              {levelOptions.map((lvl) => (
-                <li key={lvl}>
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={levelFilter.includes(lvl)}
-                      onChange={() =>
-                        toggleValue(lvl, levelFilter, setLevelFilter)
-                      }
-                    />
-                    <span className="filter-label-text">{lvl}</span>
-                  </label>
-                </li>
-              ))}
-              {levelOptions.length === 0 && (
-                <li className="empty">No levels yet</li>
-              )}
-            </ul>
-          </div>
+              <div className="filter-section">
+                <div className="filter-title">Levels</div>
+                <ul className="filter-list">
+                  {levelOptions.map((lvl) => (
+                    <li key={lvl}>
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={levelFilter.includes(lvl)}
+                          onChange={() =>
+                            toggleValue(lvl, levelFilter, setLevelFilter)
+                          }
+                        />
+                        <span className="filter-label-text">{lvl}</span>
+                      </label>
+                    </li>
+                  ))}
+                  {levelOptions.length === 0 && (
+                    <li className="empty">No levels yet</li>
+                  )}
+                </ul>
+              </div>
 
-          <div className="filter-section">
-            <div className="filter-title">Types</div>
-            <ul className="filter-list">
-              {typeOptions.map((ty) => (
-                <li key={ty}>
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={typeFilter.includes(ty)}
-                      onChange={() =>
-                        toggleValue(ty, typeFilter, setTypeFilter)
-                      }
-                    />
-                    <span className="filter-label-text">{ty}</span>
-                  </label>
-                </li>
-              ))}
-              {typeOptions.length === 0 && (
-                <li className="empty">No types yet</li>
-              )}
-            </ul>
-          </div>
-        </aside>
+              <div className="filter-section">
+                <div className="filter-title">Types</div>
+                <ul className="filter-list">
+                  {typeOptions.map((ty) => (
+                    <li key={ty}>
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={typeFilter.includes(ty)}
+                          onChange={() =>
+                            toggleValue(ty, typeFilter, setTypeFilter)
+                          }
+                        />
+                        <span className="filter-label-text">{ty}</span>
+                      </label>
+                    </li>
+                  ))}
+                  {typeOptions.length === 0 && (
+                    <li className="empty">No types yet</li>
+                  )}
+                </ul>
+              </div>
+              </aside>
+              <button
+                className="pane-tab pane-tab-right"
+                onClick={() => setShowFilters(false)}
+                aria-label="Collapse filters pane (Ctrl+F)"
+                title="Collapse filters (Ctrl+F)"
+              >
+                ◀
+              </button>
+            </>
+          ) : (
+            <button
+              className="pane-tab pane-tab-left pane-tab-collapsed"
+              onClick={() => setShowFilters(true)}
+              aria-label="Expand filters pane (Ctrl+F)"
+              title="Expand filters (Ctrl+F)"
+            >
+              ▶
+            </button>
+          )}
+        </div>
 
         <section className="logs-and-detail">
           <div className="toolbar">
@@ -555,50 +610,67 @@ function App() {
               )}
             </div>
 
-            <div className="detail-panel">
-              <div className="detail-header">Details</div>
-              {selectedLog ? (
-                <div className="detail-body">
-                  <div className="detail-row">
-                    <span className="detail-label">Timestamp</span>
-                    <span className="detail-value">
-                      {formatTimestamp(selectedLog.timestamp)}
-                    </span>
-                  </div>
-                  <div className="detail-row">
-                    <span className="detail-label">Level</span>
-                    <span className="detail-value">{selectedLog.level}</span>
-                  </div>
-                  <div className="detail-row">
-                    <span className="detail-label">Host / Service</span>
-                    <span className="detail-value">
-                      {selectedLog.host}/{selectedLog.service}
-                    </span>
-                  </div>
-                  <div className="detail-row">
-                    <span className="detail-label">Type</span>
-                    <span className="detail-value">
-                      {selectedLog.type}
-                    </span>
-                  </div>
-                  <div className="detail-row">
-                    <span className="detail-label">Summary</span>
-                    <span className="detail-value">
-                      {selectedLog.summary}
-                    </span>
-                  </div>
+            <div className={`pane-slot pane-slot-details ${showDetails ? '' : 'collapsed'}`}>
+              {showDetails ? (
+                <div className="detail-panel pane">
+                  <button
+                    className="pane-tab pane-tab-left"
+                    onClick={() => setShowDetails(false)}
+                    aria-label="Collapse details pane (Ctrl+D)"
+                    title="Collapse details (Ctrl+D)"
+                  >
+                    ▶
+                  </button>
+                  <div className="detail-header">Details</div>
+                  {selectedLog ? (
+                    <div className="detail-body">
+                      <div className="detail-row">
+                        <span className="detail-label">Timestamp</span>
+                        <span className="detail-value">
+                          {formatTimestamp(selectedLog.timestamp)}
+                        </span>
+                      </div>
+                      <div className="detail-row">
+                        <span className="detail-label">Level</span>
+                        <span className="detail-value">{selectedLog.level}</span>
+                      </div>
+                      <div className="detail-row">
+                        <span className="detail-label">Host / Service</span>
+                        <span className="detail-value">
+                          {selectedLog.host}/{selectedLog.service}
+                        </span>
+                      </div>
+                      <div className="detail-row">
+                        <span className="detail-label">Type</span>
+                        <span className="detail-value">{selectedLog.type}</span>
+                      </div>
+                      <div className="detail-row">
+                        <span className="detail-label">Summary</span>
+                        <span className="detail-value">{selectedLog.summary}</span>
+                      </div>
 
-                  <div className="detail-payload-label">Payload</div>
-                  <pre className="detail-payload">
-                    {selectedLog.payloadJson
-                      ? JSON.stringify(selectedLog.payloadJson, null, 2)
-                      : '// no payload or unknown type'}
-                  </pre>
+                      <div className="detail-payload-label">Payload</div>
+                      <pre className="detail-payload">
+                        {selectedLog.payloadJson
+                          ? JSON.stringify(selectedLog.payloadJson, null, 2)
+                          : '// no payload or unknown type'}
+                      </pre>
+                    </div>
+                  ) : (
+                    <div className="detail-body placeholder">
+                      Click a log entry to see details
+                    </div>
+                  )}
                 </div>
               ) : (
-                <div className="detail-body placeholder">
-                  Click a log entry to see details
-                </div>
+                <button
+                  className="pane-tab pane-tab-right pane-tab-collapsed"
+                  onClick={() => setShowDetails(true)}
+                  aria-label="Expand details pane (Ctrl+D)"
+                  title="Expand details (Ctrl+D)"
+                >
+                  ◀
+                </button>
               )}
             </div>
           </div>

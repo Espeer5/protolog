@@ -19,6 +19,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -330,30 +331,58 @@ func startHTTPServer(httpAddr string, buffers *memory.TopicBuffers, h *hub,
 			limit = 5000
 		}
 
-		// cursor = "eventTsMs:id"
+		// cursor = "eventTsMs:id" (or just "eventTsMs" for convenience)
 		var cursorTS, cursorID int64
 		if c := q.Get("cursor"); c != "" {
 			parts := strings.SplitN(c, ":", 2)
-			if len(parts) == 2 {
-				if ts, err := strconv.ParseInt(parts[0], 10, 64); err == nil {
+			if ts, err := strconv.ParseInt(parts[0], 10, 64); err == nil {
+				cursorTS = ts
+				if len(parts) == 2 {
 					if id, err := strconv.ParseInt(parts[1], 10, 64); err == nil {
-						cursorTS, cursorID = ts, id
+						cursorID = id
 					}
+				} else {
+					// Default cursorID lets callers page relative to a timestamp without knowing an id.
+					// - "newer": smallest id
+					// - "older": largest id (so (ts,id) comparisons include all rows at ts)
+					cursorID = 0
 				}
 			}
 		}
 
-		rows, err := storage.QueryLogsMulti(
-			db,
-			startMs, endMs,
-			topics,
-			services,
-			hosts,
-			levels,
-			types,
-			cursorTS, cursorID,
-			limit,
-		)
+		direction := strings.ToLower(strings.TrimSpace(q.Get("direction")))
+		if direction == "" {
+			direction = string(storage.QueryDirectionNewer)
+		}
+		if direction != string(storage.QueryDirectionOlder) {
+			direction = string(storage.QueryDirectionNewer)
+		}
+
+		// If cursor was provided as timestamp-only, we set a direction-aware default id.
+		if cursorTS != 0 && strings.Count(q.Get("cursor"), ":") == 0 {
+			if direction == string(storage.QueryDirectionOlder) {
+				cursorID = int64(math.MaxInt64)
+			} else {
+				cursorID = 0
+			}
+		}
+
+		searchQ := q.Get("q")
+
+		rows, err := storage.QueryLogsMultiDirectional(db, storage.QueryLogsOptions{
+			StartMs:   startMs,
+			EndMs:     endMs,
+			Topics:    topics,
+			Services:  services,
+			Hosts:     hosts,
+			Levels:    levels,
+			Types:     types,
+			Q:         searchQ,
+			CursorTS:  cursorTS,
+			CursorID:  cursorID,
+			Direction: storage.QueryDirection(direction),
+			Limit:     limit,
+		})
 		if err != nil {
 			http.Error(w, "query failed: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -391,15 +420,235 @@ func startHTTPServer(httpAddr string, buffers *memory.TopicBuffers, h *hub,
 			})
 		}
 
-		nextCursor := ""
-		if len(rows) == limit {
+		oldestCursor := ""
+		newestCursor := ""
+		oldestTS := int64(0)
+		newestTS := int64(0)
+		if len(rows) > 0 {
+			first := rows[0]
 			last := rows[len(rows)-1]
-			nextCursor = fmt.Sprintf("%d:%d", last.EventTSMs, last.ID)
+			oldestCursor = fmt.Sprintf("%d:%d", first.EventTSMs, first.ID)
+			newestCursor = fmt.Sprintf("%d:%d", last.EventTSMs, last.ID)
+			oldestTS = first.EventTSMs
+			newestTS = last.EventTSMs
+		}
+
+		// Backwards compatible "next_cursor":
+		// - direction=newer: cursor to fetch the next newer page (after newest)
+		// - direction=older: cursor to fetch the next older page (before oldest)
+		nextCursor := ""
+		if len(rows) == limit && len(rows) > 0 {
+			if direction == string(storage.QueryDirectionOlder) {
+				first := rows[0]
+				nextCursor = fmt.Sprintf("%d:%d", first.EventTSMs, first.ID)
+			} else {
+				last := rows[len(rows)-1]
+				nextCursor = fmt.Sprintf("%d:%d", last.EventTSMs, last.ID)
+			}
 		}
 
 		resp := map[string]any{
-			"items":       out,
-			"next_cursor": nextCursor,
+			"items":          out,
+			"next_cursor":    nextCursor,
+			"direction":      direction,
+			"older_cursor":   oldestCursor,
+			"newer_cursor":   newestCursor,
+			"oldest_ts_ms":   oldestTS,
+			"newest_ts_ms":   newestTS,
+			"returned_count": len(out),
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+
+	// Anchor fetch: logs around a timestamp.
+	// GET /api/logs/around?ts=<rfc3339>&before=<n>&after=<n>[&filters...]
+	mux.HandleFunc("/api/logs/around", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+
+		tsStr := q.Get("ts")
+		if tsStr == "" {
+			http.Error(w, "missing ts", http.StatusBadRequest)
+			return
+		}
+		anchorT, err := time.Parse(time.RFC3339Nano, tsStr)
+		if err != nil {
+			anchorT, err = time.Parse(time.RFC3339, tsStr)
+			if err != nil {
+				http.Error(w, "invalid ts", http.StatusBadRequest)
+				return
+			}
+		}
+		anchorMs := anchorT.UnixMilli()
+
+		before := 200
+		after := 200
+		if s := q.Get("before"); s != "" {
+			if v, err := strconv.Atoi(s); err == nil && v >= 0 {
+				before = v
+			}
+		}
+		if s := q.Get("after"); s != "" {
+			if v, err := strconv.Atoi(s); err == nil && v >= 0 {
+				after = v
+			}
+		}
+		if before > 5000 {
+			before = 5000
+		}
+		if after > 5000 {
+			after = 5000
+		}
+
+		startStr := q.Get("start")
+		endStr := q.Get("end")
+		if startStr == "" || endStr == "" {
+			http.Error(w, "missing start or end", http.StatusBadRequest)
+			return
+		}
+
+		startT, err := time.Parse(time.RFC3339Nano, startStr)
+		if err != nil {
+			startT, err = time.Parse(time.RFC3339, startStr)
+			if err != nil {
+				http.Error(w, "invalid start time", http.StatusBadRequest)
+				return
+			}
+		}
+		endT, err := time.Parse(time.RFC3339Nano, endStr)
+		if err != nil {
+			endT, err = time.Parse(time.RFC3339, endStr)
+			if err != nil {
+				http.Error(w, "invalid end time", http.StatusBadRequest)
+				return
+			}
+		}
+
+		startMs := startT.UnixMilli()
+		endMs := endT.UnixMilli()
+
+		// Multi-value filters via repeated query params
+		topics := q["topic"]
+		services := q["service"]
+		hosts := q["host"]
+		types := q["type"]
+
+		levelStrs := q["level"]
+		levels := make([]int, 0, len(levelStrs))
+		for _, s := range levelStrs {
+			if s == "" {
+				continue
+			}
+			if n, err := strconv.Atoi(s); err == nil {
+				levels = append(levels, n)
+				continue
+			}
+			if v, ok := logging.LogLevel_value[s]; ok {
+				levels = append(levels, int(v))
+			} else {
+				key := "LOG_LEVEL_" + strings.ToUpper(s)
+				if v, ok := logging.LogLevel_value[key]; ok {
+					levels = append(levels, int(v))
+				}
+			}
+		}
+
+		searchQ := q.Get("q")
+
+		olderRows, err := storage.QueryLogsMultiDirectional(db, storage.QueryLogsOptions{
+			StartMs:   startMs,
+			EndMs:     endMs,
+			Topics:    topics,
+			Services:  services,
+			Hosts:     hosts,
+			Levels:    levels,
+			Types:     types,
+			Q:         searchQ,
+			CursorTS:  anchorMs,
+			CursorID:  int64(math.MaxInt64),
+			Direction: storage.QueryDirectionOlder,
+			Limit:     before,
+		})
+		if err != nil {
+			http.Error(w, "query failed: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		newerRows, err := storage.QueryLogsMultiDirectional(db, storage.QueryLogsOptions{
+			StartMs:   startMs,
+			EndMs:     endMs,
+			Topics:    topics,
+			Services:  services,
+			Hosts:     hosts,
+			Levels:    levels,
+			Types:     types,
+			Q:         searchQ,
+			CursorTS:  anchorMs,
+			CursorID:  0,
+			Direction: storage.QueryDirectionNewer,
+			Limit:     after,
+		})
+		if err != nil {
+			http.Error(w, "query failed: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		rows := append(olderRows, newerRows...)
+
+		out := make([]wsLogMessage, 0, len(rows))
+		for _, r := range rows {
+			dto := logDTO{
+				Topic:   r.Topic,
+				Level:   logging.LogLevel(r.Level).String(),
+				Service: "",
+				Host:    "",
+				Summary: "",
+				Type:    "",
+			}
+
+			dto.Timestamp = time.UnixMilli(r.EventTSMs).UTC().Format(time.RFC3339Nano)
+			if r.Service.Valid { dto.Service = r.Service.String }
+			if r.Host.Valid { dto.Host = r.Host.String }
+			if r.Summary.Valid { dto.Summary = r.Summary.String }
+			if r.Type.Valid { dto.Type = r.Type.String }
+
+			var payload json.RawMessage
+			if h.registry != nil && len(r.Payload) > 0 && dto.Type != "" {
+				if b, err := h.registry.FormatJSON(dto.Type, r.Payload); err == nil {
+					payload = json.RawMessage(b)
+				} else {
+					log.Printf("history payload decode failed for type %q: %v", dto.Type, err)
+				}
+			}
+
+			out = append(out, wsLogMessage{
+				logDTO:      dto,
+				PayloadJSON: payload,
+			})
+		}
+
+		oldestCursor := ""
+		newestCursor := ""
+		oldestTS := int64(0)
+		newestTS := int64(0)
+		if len(rows) > 0 {
+			first := rows[0]
+			last := rows[len(rows)-1]
+			oldestCursor = fmt.Sprintf("%d:%d", first.EventTSMs, first.ID)
+			newestCursor = fmt.Sprintf("%d:%d", last.EventTSMs, last.ID)
+			oldestTS = first.EventTSMs
+			newestTS = last.EventTSMs
+		}
+
+		resp := map[string]any{
+			"items":          out,
+			"anchor_ts_ms":   anchorMs,
+			"older_cursor":   oldestCursor,
+			"newer_cursor":   newestCursor,
+			"oldest_ts_ms":   oldestTS,
+			"newest_ts_ms":   newestTS,
+			"returned_count": len(out),
 		}
 
 		w.Header().Set("Content-Type", "application/json")

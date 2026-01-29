@@ -6,7 +6,7 @@ export interface LogDTO {
   service: string
   summary: string
   type: string
-  payloadJson?: any
+  payloadJson?: unknown
 }
 
 export interface TopicsResponse {
@@ -16,4 +16,10 @@ export interface TopicsResponse {
 export type LogsQueryResponse = {
   items: LogDTO[]
   next_cursor?: string
+  direction?: 'older' | 'newer'
+  older_cursor?: string
+  newer_cursor?: string
+  oldest_ts_ms?: number
+  newest_ts_ms?: number
+  returned_count?: number
 }

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import type { LogDTO, TopicsResponse } from './types'
-import { formatTimestamp, toDatetimeLocalValue } from './utils/time'
+import type { LogDTO, LogsQueryResponse, TopicsResponse } from './types'
+import { formatTimestamp, getLocalTimezoneShort, toDatetimeLocalValue } from './utils/time'
 import './App.css'
 
 type StatusState =
@@ -10,6 +10,7 @@ type StatusState =
   | { kind: 'error'; message: string }
 
 type Mode = 'live' | 'history'
+type HistoryDirection = 'older' | 'newer'
 
 function App() {
   // Raw data
@@ -37,10 +38,16 @@ function App() {
     const d = new Date()
     return toDatetimeLocalValue(d)
   })
-  const [historyCursor, setHistoryCursor] = useState<string>('')
   const [historyLoading, setHistoryLoading] = useState(false)
-  const [historyHasMore, setHistoryHasMore] = useState(false)
+  const [historySearch, setHistorySearch] = useState('')
 
+  // Loaded bounds / cursors for bidirectional paging (always "ASC" ordered in the UI)
+  const [historyOldestCursor, setHistoryOldestCursor] = useState('')
+  const [historyNewestCursor, setHistoryNewestCursor] = useState('')
+  const [historyOldestTsMs, setHistoryOldestTsMs] = useState<number>(0)
+  const [historyNewestTsMs, setHistoryNewestTsMs] = useState<number>(0)
+  const [showJumpToTime, setShowJumpToTime] = useState(false)
+  const [jumpToTimeValue, setJumpToTimeValue] = useState('')
 
   const [status, setStatus] = useState<StatusState>({ kind: 'disconnected' })
   const [paused, setPaused] = useState(false)
@@ -52,6 +59,7 @@ function App() {
   const pausedRef = useRef(false)
   const autoScrollRef = useRef(true)
   const modeRef = useRef<Mode>('live')
+  const jumpToTimeInputRef = useRef<HTMLInputElement | null>(null)
 
   // --- Helpers for filters ---
 
@@ -122,17 +130,19 @@ function App() {
 
     // Reset history pagination when entering history mode.
     if (mode === 'history') {
-      setHistoryCursor('')
-      fetchHistoryPage(true)
+      setHistoryOldestCursor('')
+      setHistoryNewestCursor('')
+      setHistoryOldestTsMs(0)
+      setHistoryNewestTsMs(0)
+      fetchHistoryPage({ reset: true, direction: 'newer' })
     } else {
-      setHistoryCursor('')
-      setHistoryHasMore(false)
       setHistoryLoading(false)
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- fetchHistoryPage is stable enough for mode switch only
   }, [mode])
 
   // --- Fetch historical logs from the API ---
-  async function fetchHistoryPage(reset: boolean) {
+  async function fetchHistoryPage(opts: { reset: boolean; direction: HistoryDirection }) {
     if (historyLoading) return
     setHistoryLoading(true)
     try {
@@ -147,26 +157,120 @@ function App() {
       hostFilter.forEach(h => params.append('host', h))
       typeFilter.forEach(t => params.append('type', t))
       levelFilter.forEach(l => params.append('level', l))
+      if (historySearch.trim()) params.set('q', historySearch.trim())
 
       params.set('limit', '500')
-      if (!reset && historyCursor) params.set('cursor', historyCursor)
+      params.set('direction', opts.direction)
+
+      if (!opts.reset) {
+        const cursorToUse =
+          opts.direction === 'older' ? historyOldestCursor : historyNewestCursor
+        if (cursorToUse) params.set('cursor', cursorToUse)
+      }
 
       const res = await fetch(`/api/logs?${params.toString()}`)
       if (!res.ok) {
         const body = await res.text().catch(() => '')
         throw new Error(`HTTP ${res.status} ${res.statusText}: ${body}`)
       }
-      const data = (await res.json()) as { items: LogDTO[]; next_cursor?: string }
+      const data = (await res.json()) as LogsQueryResponse
+      const items = data.items ?? []
 
-      setHistoryCursor(data.next_cursor ?? '')
-      setHistoryHasMore(Boolean(data.next_cursor))
+      // Derive loaded-window metadata from items when backend doesn't return it (or returns 0)
+      const firstTs =
+        typeof data.oldest_ts_ms === 'number' && data.oldest_ts_ms > 0
+          ? data.oldest_ts_ms
+          : items.length > 0
+            ? new Date(items[0].timestamp).getTime()
+            : 0
+      const lastTs =
+        typeof data.newest_ts_ms === 'number' && data.newest_ts_ms > 0
+          ? data.newest_ts_ms
+          : items.length > 0
+            ? new Date(items[items.length - 1].timestamp).getTime()
+            : 0
+      const olderCur =
+        typeof data.older_cursor === 'string' && data.older_cursor.length > 0
+          ? data.older_cursor
+          : items.length > 0
+            ? String(new Date(items[0].timestamp).getTime())
+            : ''
+      const newerCur =
+        typeof data.newer_cursor === 'string' && data.newer_cursor.length > 0
+          ? data.newer_cursor
+          : items.length > 0
+            ? String(new Date(items[items.length - 1].timestamp).getTime())
+            : ''
 
-      setLogs((prev) => (reset ? data.items : [...prev, ...data.items]))
+      setHistoryOldestTsMs(firstTs)
+      setHistoryNewestTsMs(lastTs)
+      setHistoryOldestCursor(olderCur)
+      setHistoryNewestCursor(newerCur)
+
+      setLogs((prev) => {
+        if (opts.reset) return items
+        if (opts.direction === 'older') return [...items, ...prev]
+        return [...prev, ...items]
+      })
       setSelectedLog(null)
       setHasNewLogs(false)
     } catch (err) {
       console.error('History query failed:', err)
       setStatus({ kind: 'error', message: 'History query failed' })
+    } finally {
+      setHistoryLoading(false)
+    }
+  }
+
+  function setRangeMs(lookbackMs: number) {
+    const end = new Date()
+    const start = new Date(end.getTime() - lookbackMs)
+    setStartTime(toDatetimeLocalValue(start))
+    setEndTime(toDatetimeLocalValue(end))
+  }
+
+  // --- Jump to time: fetch logs around a timestamp via /api/logs/around ---
+  async function fetchHistoryAround(tsIso: string, before = 200, after = 200) {
+    if (historyLoading) return
+    setHistoryLoading(true)
+    try {
+      const startIso = new Date(startTime).toISOString()
+      const endIso = new Date(endTime).toISOString()
+      const params = new URLSearchParams()
+      params.set('ts', tsIso)
+      params.set('start', startIso)
+      params.set('end', endIso)
+      params.set('before', String(before))
+      params.set('after', String(after))
+      topicFilter.forEach(t => params.append('topic', t))
+      serviceFilter.forEach(s => params.append('service', s))
+      hostFilter.forEach(h => params.append('host', h))
+      typeFilter.forEach(t => params.append('type', t))
+      levelFilter.forEach(l => params.append('level', l))
+      if (historySearch.trim()) params.set('q', historySearch.trim())
+
+      const res = await fetch(`/api/logs/around?${params.toString()}`)
+      if (!res.ok) {
+        const body = await res.text().catch(() => '')
+        throw new Error(`HTTP ${res.status} ${res.statusText}: ${body}`)
+      }
+      const data = (await res.json()) as {
+        items: LogDTO[]
+        oldest_ts_ms?: number
+        newest_ts_ms?: number
+        older_cursor?: string
+        newer_cursor?: string
+      }
+      setLogs(data.items ?? [])
+      if (typeof data.oldest_ts_ms === 'number') setHistoryOldestTsMs(data.oldest_ts_ms)
+      if (typeof data.newest_ts_ms === 'number') setHistoryNewestTsMs(data.newest_ts_ms)
+      if (typeof data.older_cursor === 'string') setHistoryOldestCursor(data.older_cursor)
+      if (typeof data.newer_cursor === 'string') setHistoryNewestCursor(data.newer_cursor)
+      setSelectedLog(null)
+      setShowJumpToTime(false)
+    } catch (err) {
+      console.error('Jump to time failed:', err)
+      setStatus({ kind: 'error', message: 'Jump to time failed' })
     } finally {
       setHistoryLoading(false)
     }
@@ -181,7 +285,7 @@ function App() {
       const data = (await res.json()) as TopicsResponse
       const t = data.topics ?? []
       setKnownTopics(t)
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error('Failed to fetch topics:', err)
       setStatus({ kind: 'error', message: 'Failed to fetch topics' })
     }
@@ -258,24 +362,57 @@ function App() {
   }, [])
 
   // Keyboard shortcuts
-  // - Ctrl+F: toggle Filters pane (overrides browser find)
-  // - Ctrl+D: toggle Details pane
+  // - Ctrl+F: toggle Filters pane; Ctrl+D: toggle Details pane
+  // - History: [ ] older/newer; Shift+J jump-to-time; Enter rerun; A anchor on selected log
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      if (!e.ctrlKey) return
-      const key = e.key.toLowerCase()
-      if (key === 'f') {
-        e.preventDefault()
-        setShowFilters((v) => !v)
-      } else if (key === 'd') {
-        e.preventDefault()
-        setShowDetails((v) => !v)
+      const target = e.target as HTMLElement
+      const inInput = /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)
+
+      if (e.ctrlKey) {
+        const key = e.key.toLowerCase()
+        if (key === 'f') {
+          e.preventDefault()
+          setShowFilters((v) => !v)
+        } else if (key === 'd') {
+          e.preventDefault()
+          setShowDetails((v) => !v)
+        }
+        return
+      }
+
+      if (modeRef.current === 'history' && !inInput) {
+        if (e.key === '[') {
+          e.preventDefault()
+          if (historyOldestCursor && !historyLoading) {
+            fetchHistoryPage({ reset: false, direction: 'older' })
+          }
+        } else if (e.key === ']') {
+          e.preventDefault()
+          if (historyNewestCursor && !historyLoading) {
+            fetchHistoryPage({ reset: false, direction: 'newer' })
+          }
+        } else if (e.shiftKey && e.key.toLowerCase() === 'j') {
+          e.preventDefault()
+          setShowJumpToTime((v) => !v)
+          setJumpToTimeValue(toDatetimeLocalValue(new Date()))
+          setTimeout(() => jumpToTimeInputRef.current?.focus(), 0)
+        } else if (e.key === 'Enter') {
+          e.preventDefault()
+          fetchHistoryPage({ reset: true, direction: 'newer' })
+        } else if (e.key.toLowerCase() === 'a') {
+          e.preventDefault()
+          if (selectedLog?.timestamp) {
+            fetchHistoryAround(selectedLog.timestamp, 200, 200)
+          }
+        }
       }
     }
 
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- fetchHistoryPage/fetchHistoryAround are stable by closure
+  }, [historyOldestCursor, historyNewestCursor, historyLoading, selectedLog])
 
   // --- Controls ---
 
@@ -499,46 +636,177 @@ function App() {
         <section className="logs-and-detail">
           <div className="toolbar">
             <div className="toolbar-left">
-              <span className="label">Logs</span>
+              <span className="label"></span>
             </div>
             <div className="toolbar-right">
-              <button onClick={togglePaused}>
-                {paused ? 'Resume' : 'Pause'}
-              </button>
-              <button onClick={jumpToBottom}>Bottom</button>
-              <button onClick={clearScreen}>Clear screen</button>
-              <button onClick={() => setMode(mode === 'live' ? 'history' : 'live')}>
-                {mode === 'live' ? 'History' : 'Live'}
-              </button>
               {mode === 'history' && (
                 <div className="history-controls">
-                  <label>
-                    Start
-                    <input
-                      type="datetime-local"
-                      value={startTime}
-                      onChange={(e) => setStartTime(e.target.value)}
-                    />
-                  </label>
-                  <label>
-                    End
-                    <input
-                      type="datetime-local"
-                      value={endTime}
-                      onChange={(e) => setEndTime(e.target.value)}
-                    />
-                  </label>
-                  <button onClick={() => { setHistoryCursor(''); fetchHistoryPage(true) }}>
-                    Run
-                  </button>
-                  <button
-                    disabled={!historyHasMore || historyLoading}
-                    onClick={() => fetchHistoryPage(false)}
-                  >
-                    Load more
-                  </button>
+                  <div className="history-scope">
+                    <div className="history-presets">
+                      <button
+                        className="history-preset"
+                        onClick={() => { setRangeMs(5 * 60 * 1000); fetchHistoryPage({ reset: true, direction: 'newer' }) }}
+                      >
+                        5m
+                      </button>
+                      <button
+                        className="history-preset"
+                        onClick={() => { setRangeMs(15 * 60 * 1000); fetchHistoryPage({ reset: true, direction: 'newer' }) }}
+                      >
+                        15m
+                      </button>
+                      <button
+                        className="history-preset"
+                        onClick={() => { setRangeMs(60 * 60 * 1000); fetchHistoryPage({ reset: true, direction: 'newer' }) }}
+                      >
+                        1h
+                      </button>
+                      <button
+                        className="history-preset"
+                        onClick={() => { setRangeMs(6 * 60 * 60 * 1000); fetchHistoryPage({ reset: true, direction: 'newer' }) }}
+                      >
+                        6h
+                      </button>
+                      <button
+                        className="history-preset"
+                        onClick={() => { setRangeMs(24 * 60 * 60 * 1000); fetchHistoryPage({ reset: true, direction: 'newer' }) }}
+                      >
+                        24h
+                      </button>
+                    </div>
+
+                    <label className="history-field">
+                      <span className="history-field-label">Start ({getLocalTimezoneShort()})</span>
+                      <input
+                        type="datetime-local"
+                        value={startTime}
+                        onChange={(e) => setStartTime(e.target.value)}
+                      />
+                    </label>
+                    <label className="history-field">
+                      <span className="history-field-label">End ({getLocalTimezoneShort()})</span>
+                      <input
+                        type="datetime-local"
+                        value={endTime}
+                        onChange={(e) => setEndTime(e.target.value)}
+                      />
+                    </label>
+
+                    <label className="history-field history-search">
+                      <span className="history-field-label">Search</span>
+                      <input
+                        type="text"
+                        value={historySearch}
+                        placeholder="summary/topic/service/host/type"
+                        onChange={(e) => setHistorySearch(e.target.value)}
+                      />
+                    </label>
+
+                    <div className="history-actions">
+                      <button onClick={() => fetchHistoryPage({ reset: true, direction: 'newer' })}>
+                        Run
+                      </button>
+                      <button
+                        disabled={historyLoading || !historyOldestCursor}
+                        onClick={() => fetchHistoryPage({ reset: false, direction: 'older' })}
+                        title="Load older ([)"
+                      >
+                        Load older
+                      </button>
+                      <button
+                        disabled={historyLoading || !historyNewestCursor}
+                        onClick={() => fetchHistoryPage({ reset: false, direction: 'newer' })}
+                        title="Load newer (])"
+                      >
+                        Load newer
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowJumpToTime((v) => !v)
+                          setJumpToTimeValue(toDatetimeLocalValue(new Date()))
+                          setTimeout(() => jumpToTimeInputRef.current?.focus(), 0)
+                        }}
+                        title="Jump to time (Shift+J)"
+                      >
+                        Jump to time
+                      </button>
+                      {selectedLog && (
+                        <button
+                          type="button"
+                          onClick={() => fetchHistoryAround(selectedLog.timestamp, 200, 200)}
+                          disabled={historyLoading}
+                          title="Load 200 logs before/after selected (A)"
+                        >
+                          Around selected
+                        </button>
+                      )}
+                    </div>
+
+                    {showJumpToTime && (
+                      <div className="history-jump">
+                        <label className="history-field">
+                          <span className="history-field-label">Time ({getLocalTimezoneShort()})</span>
+                          <input
+                            ref={jumpToTimeInputRef}
+                            type="datetime-local"
+                            value={jumpToTimeValue}
+                            onChange={(e) => setJumpToTimeValue(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Escape') setShowJumpToTime(false)
+                              if (e.key === 'Enter') {
+                                e.preventDefault()
+                                const ts = new Date(jumpToTimeValue).toISOString()
+                                if (!Number.isNaN(new Date(jumpToTimeValue).getTime())) {
+                                  fetchHistoryAround(ts, 200, 200)
+                                }
+                              }
+                            }}
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const ts = new Date(jumpToTimeValue).toISOString()
+                            if (!Number.isNaN(new Date(jumpToTimeValue).getTime())) {
+                              fetchHistoryAround(ts, 200, 200)
+                            }
+                          }}
+                          disabled={historyLoading}
+                        >
+                          Go
+                        </button>
+                        <button type="button" onClick={() => setShowJumpToTime(false)}>
+                          Cancel
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="history-meta">
+                      <span className="history-meta-item">
+                        Loaded ({getLocalTimezoneShort()}): {historyOldestTsMs ? formatTimestamp(new Date(historyOldestTsMs).toISOString(), { zone: 'local' }) : '—'}
+                        {' '}→{' '}
+                        {historyNewestTsMs ? formatTimestamp(new Date(historyNewestTsMs).toISOString(), { zone: 'local' }) : '—'}
+                      </span>
+                      <span className="history-meta-item">
+                        {logs.length} logs
+                      </span>
+                    </div>
+                  </div>
                 </div>
               )}
+              <div className="toolbar-actions">
+                {mode === 'live' && (
+                  <button onClick={togglePaused}>
+                    {paused ? 'Resume' : 'Pause'}
+                  </button>
+                )}
+                <button onClick={jumpToBottom}>Bottom</button>
+                <button onClick={clearScreen}>Clear screen</button>
+                <button onClick={() => setMode(mode === 'live' ? 'history' : 'live')}>
+                  {mode === 'live' ? 'History' : 'Live'}
+                </button>
+              </div>
             </div>
           </div>
 
@@ -573,7 +841,7 @@ function App() {
                         onClick={() => setSelectedLog(l)}
                       >
                         <div className="log-col log-col-ts">
-                          {formatTimestamp(l.timestamp)}
+                          {formatTimestamp(l.timestamp, { zone: 'utc' })}
                         </div>
                         <div className="log-col log-col-level">
                           <span
@@ -625,9 +893,9 @@ function App() {
                   {selectedLog ? (
                     <div className="detail-body">
                       <div className="detail-row">
-                        <span className="detail-label">Timestamp</span>
+                        <span className="detail-label">Timestamp (UTC)</span>
                         <span className="detail-value">
-                          {formatTimestamp(selectedLog.timestamp)}
+                          {formatTimestamp(selectedLog.timestamp, { zone: 'utc' })}
                         </span>
                       </div>
                       <div className="detail-row">

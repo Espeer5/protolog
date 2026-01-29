@@ -301,3 +301,162 @@ LIMIT ?`
 	return out, rows.Err()
 }
 
+type QueryDirection string
+
+const (
+	QueryDirectionNewer QueryDirection = "newer"
+	QueryDirectionOlder QueryDirection = "older"
+)
+
+type QueryLogsOptions struct {
+	StartMs int64
+	EndMs   int64
+
+	Topics   []string
+	Services []string
+	Hosts    []string
+	Levels   []int
+	Types    []string
+
+	// Optional search (substring match) across textual fields.
+	// Note: payload is binary protobuf; we intentionally do NOT search it here.
+	Q string
+
+	// Cursor is (event_ts_ms, id) for stable paging. If CursorTS==0, paging is disabled.
+	CursorTS int64
+	CursorID int64
+
+	Direction QueryDirection
+	Limit     int
+}
+
+// QueryLogsMultiDirectional queries by time range + optional multi-value filters,
+// optionally applying cursor paging in either "newer" (after cursor) or "older"
+// (before cursor) direction.
+//
+// Returns results ordered ASC by (event_ts_ms, id) regardless of direction, so the
+// frontend can always display them naturally.
+func QueryLogsMultiDirectional(db *sql.DB, opt QueryLogsOptions) ([]LogRow, error) {
+	where := []string{
+		"event_ts_ms >= ?",
+		"event_ts_ms < ?",
+	}
+	args := []any{opt.StartMs, opt.EndMs}
+
+	// helper to build "col IN (?, ?, ?)"
+	addInStrings := func(col string, vals []string) {
+		if len(vals) == 0 {
+			return
+		}
+		ph := make([]string, 0, len(vals))
+		for range vals {
+			ph = append(ph, "?")
+		}
+		where = append(where, col+" IN ("+strings.Join(ph, ",")+")")
+		for _, v := range vals {
+			args = append(args, v)
+		}
+	}
+	addInInts := func(col string, vals []int) {
+		if len(vals) == 0 {
+			return
+		}
+		ph := make([]string, 0, len(vals))
+		for range vals {
+			ph = append(ph, "?")
+		}
+		where = append(where, col+" IN ("+strings.Join(ph, ",")+")")
+		for _, v := range vals {
+			args = append(args, v)
+		}
+	}
+
+	addInStrings("topic", opt.Topics)
+	addInStrings("service", opt.Services)
+	addInStrings("host", opt.Hosts)
+	addInStrings("type", opt.Types)
+	addInInts("level", opt.Levels)
+
+	if strings.TrimSpace(opt.Q) != "" {
+		// substring search; avoid matching NULLs by coalescing to empty string
+		where = append(where, `(
+			COALESCE(summary,'') LIKE '%' || ? || '%'
+			OR COALESCE(topic,'') LIKE '%' || ? || '%'
+			OR COALESCE(service,'') LIKE '%' || ? || '%'
+			OR COALESCE(host,'') LIKE '%' || ? || '%'
+			OR COALESCE(type,'') LIKE '%' || ? || '%'
+		)`)
+		q := strings.TrimSpace(opt.Q)
+		args = append(args, q, q, q, q, q)
+	}
+
+	// cursor paging
+	dir := opt.Direction
+	if dir != QueryDirectionOlder {
+		dir = QueryDirectionNewer
+	}
+	order := "event_ts_ms ASC, id ASC"
+	if opt.CursorTS != 0 {
+		if dir == QueryDirectionOlder {
+			where = append(where, "(event_ts_ms < ? OR (event_ts_ms = ? AND id < ?))")
+			args = append(args, opt.CursorTS, opt.CursorTS, opt.CursorID)
+			order = "event_ts_ms DESC, id DESC"
+		} else {
+			where = append(where, "(event_ts_ms > ? OR (event_ts_ms = ? AND id > ?))")
+			args = append(args, opt.CursorTS, opt.CursorTS, opt.CursorID)
+		}
+	}
+
+	limit := opt.Limit
+	if limit <= 0 {
+		limit = 500
+	}
+	args = append(args, limit)
+
+	q := `
+SELECT
+  id, event_ts_ms,
+  topic, service, level,
+  summary, type, host, pid,
+  payload
+FROM logs
+WHERE ` + strings.Join(where, "\n  AND ") + `
+ORDER BY ` + order + `
+LIMIT ?`
+
+	rows, err := db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]LogRow, 0, limit)
+	for rows.Next() {
+		var r LogRow
+		var payload sql.RawBytes
+		if err := rows.Scan(
+			&r.ID, &r.EventTSMs,
+			&r.Topic, &r.Service, &r.Level,
+			&r.Summary, &r.Type, &r.Host, &r.Pid,
+			&payload,
+		); err != nil {
+			return nil, err
+		}
+		if payload != nil {
+			r.Payload = append([]byte(nil), payload...)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// If we queried in DESC order (older paging), normalize to ASC for consumers.
+	if dir == QueryDirectionOlder {
+		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+			out[i], out[j] = out[j], out[i]
+		}
+	}
+	return out, nil
+}
+

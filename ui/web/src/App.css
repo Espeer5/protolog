@@ -195,7 +195,81 @@ button:hover {
 
 .toolbar-right {
   display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.toolbar-actions {
+  display: flex;
   gap: 0.25rem;
+  align-items: center;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.history-controls {
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.history-scope {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+  padding-left: 0.25rem;
+}
+
+.history-presets {
+  display: flex;
+  gap: 0.25rem;
+  flex-wrap: wrap;
+}
+
+.history-preset {
+  font: inherit;
+  font-size: 0.75rem;
+  padding: 0.15rem 0.35rem;
+}
+
+.history-field {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.history-field-label {
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.history-search input[type='text'] {
+  width: 220px;
+}
+
+.history-actions {
+  display: flex;
+  gap: 0.25rem;
+  align-items: center;
+}
+
+.history-meta {
+  display: flex;
+  gap: 0.5rem;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.history-jump {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
 }
 
 #currentTopic {

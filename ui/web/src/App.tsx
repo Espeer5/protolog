@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import type { LogDTO, LogsQueryResponse, TopicsResponse } from './types'
 import { formatTimestamp, getLocalTimezoneShort, toDatetimeLocalValue } from './utils/time'
 import './App.css'
@@ -11,6 +11,45 @@ type StatusState =
 
 type Mode = 'live' | 'history'
 type HistoryDirection = 'older' | 'newer'
+
+type LogColumnId = 'timestamp' | 'level' | 'topic' | 'service' | 'type' | 'summary'
+
+const LOG_COLUMNS: Array<{
+  id: LogColumnId
+  label: string
+  minWidth: number
+  defaultWidth: number
+}> = [
+  { id: 'timestamp', label: 'Time', minWidth: 48, defaultWidth: 200 },
+  { id: 'level', label: 'Level', minWidth: 36, defaultWidth: 80 },
+  { id: 'topic', label: 'Topic', minWidth: 48, defaultWidth: 120 },
+  { id: 'service', label: 'Service', minWidth: 48, defaultWidth: 140 },
+  { id: 'type', label: 'Type', minWidth: 48, defaultWidth: 140 },
+  { id: 'summary', label: 'Summary', minWidth: 64, defaultWidth: 280 },
+]
+
+function getLogColumnValue(log: LogDTO, colId: LogColumnId): React.ReactNode {
+  switch (colId) {
+    case 'timestamp':
+      return formatTimestamp(log.timestamp, { zone: 'utc' })
+    case 'level':
+      return (
+        <span className={`level-badge level-${log.level.toLowerCase()}`}>
+          {log.level.replace('LOG_LEVEL_', '')}
+        </span>
+      )
+    case 'topic':
+      return log.topic
+    case 'service':
+      return log.service
+    case 'type':
+      return log.type
+    case 'summary':
+      return log.summary
+    default:
+      return ''
+  }
+}
 
 function App() {
   // Raw data
@@ -53,6 +92,23 @@ function App() {
   const [paused, setPaused] = useState(false)
   const [hasNewLogs, setHasNewLogs] = useState(false)
 
+  // Log table columns: widths (px) and visibility
+  const [logColumnWidths, setLogColumnWidths] = useState<Partial<Record<LogColumnId, number>>>({})
+  const [logColumnVisibility, setLogColumnVisibility] = useState<Record<LogColumnId, boolean>>(() =>
+    Object.fromEntries(LOG_COLUMNS.map((c) => [c.id, true])) as Record<LogColumnId, boolean>
+  )
+  const [showColumnsMenu, setShowColumnsMenu] = useState(false)
+  const [resizingColumn, setResizingColumn] = useState<LogColumnId | null>(null)
+  const resizeStartXRef = useRef(0)
+  const resizeStartWidthRef = useRef(0)
+  const columnsMenuRef = useRef<HTMLDivElement | null>(null)
+
+  const visibleLogColumns = LOG_COLUMNS.filter((c) => logColumnVisibility[c.id])
+  const getColumnWidth = (colId: LogColumnId) => {
+    const col = LOG_COLUMNS.find((c) => c.id === colId)
+    return col ? (logColumnWidths[colId] ?? col.defaultWidth) : 120
+  }
+
   // Refs
   const wsRef = useRef<WebSocket | null>(null)
   const logsRef = useRef<HTMLDivElement | null>(null)
@@ -60,6 +116,41 @@ function App() {
   const autoScrollRef = useRef(true)
   const modeRef = useRef<Mode>('live')
   const jumpToTimeInputRef = useRef<HTMLInputElement | null>(null)
+
+  // Column resize: global mousemove/mouseup while dragging
+  useEffect(() => {
+    if (resizingColumn === null) return
+    document.body.classList.add('log-col-resizing')
+    const col = LOG_COLUMNS.find((c) => c.id === resizingColumn)
+    const minW = col?.minWidth ?? 60
+    function onMove(e: MouseEvent) {
+      const delta = e.clientX - resizeStartXRef.current
+      const newW = Math.max(minW, resizeStartWidthRef.current + delta)
+      setLogColumnWidths((prev) => ({ ...prev, [resizingColumn as LogColumnId]: newW }))
+    }
+    function onUp() {
+      setResizingColumn(null)
+      document.body.classList.remove('log-col-resizing')
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+    return () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+      document.body.classList.remove('log-col-resizing')
+    }
+  }, [resizingColumn])
+
+  // Close columns menu when clicking outside
+  useEffect(() => {
+    if (!showColumnsMenu) return
+    function onDocClick(e: MouseEvent) {
+      if (columnsMenuRef.current?.contains(e.target as Node)) return
+      setShowColumnsMenu(false)
+    }
+    document.addEventListener('mousedown', onDocClick)
+    return () => document.removeEventListener('mousedown', onDocClick)
+  }, [showColumnsMenu])
 
   // --- Helpers for filters ---
 
@@ -637,6 +728,36 @@ function App() {
           <div className="toolbar">
             <div className="toolbar-left">
               <span className="label"></span>
+              <div className="columns-menu-wrap" ref={columnsMenuRef}>
+                <button
+                  type="button"
+                  className="columns-menu-trigger"
+                  onClick={() => setShowColumnsMenu((v) => !v)}
+                  aria-expanded={showColumnsMenu}
+                  aria-haspopup="true"
+                >
+                  Columns
+                </button>
+                {showColumnsMenu && (
+                  <div className="columns-menu" role="menu">
+                    {LOG_COLUMNS.map((c) => (
+                      <label key={c.id} className="columns-menu-item">
+                        <input
+                          type="checkbox"
+                          checked={logColumnVisibility[c.id]}
+                          onChange={() =>
+                            setLogColumnVisibility((prev) => ({
+                              ...prev,
+                              [c.id]: !prev[c.id],
+                            }))
+                          }
+                        />
+                        <span>{c.label}</span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
             <div className="toolbar-right">
               {mode === 'history' && (
@@ -820,15 +941,37 @@ function App() {
               >
                 {filteredLogs.length === 0 ? (
                   <span className="placeholder">No logs (check filters?)</span>
+                ) : visibleLogColumns.length === 0 ? (
+                  <span className="placeholder">Show at least one column (Columns menu)</span>
                 ) : (
-                  <div className="log-table">
+                  <div
+                    className="log-table"
+                    style={{
+                      ['--log-grid-cols' as string]: visibleLogColumns
+                        .map((c) => `${getColumnWidth(c.id)}px 8px`)
+                        .join(' '),
+                    }}
+                  >
                     <div className="log-header-row">
-                      <div className="log-col log-col-ts">Time</div>
-                      <div className="log-col log-col-level">Level</div>
-                      <div className="log-col log-col-topic">Topic</div>
-                      <div className="log-col log-col-host">Service</div>
-                      <div className="log-col log-col-type">Type</div>
-                      <div className="log-col log-col-summary">Summary</div>
+                      {visibleLogColumns.flatMap((c) => [
+                        <div key={`${c.id}-label`} className={`log-col log-col-${c.id}`}>
+                          {c.label}
+                        </div>,
+                        <div
+                          key={`${c.id}-resize`}
+                          className="log-col-resize-handle"
+                          role="separator"
+                          aria-orientation="vertical"
+                          onMouseDown={(e) => {
+                            e.preventDefault()
+                            e.stopPropagation()
+                            setResizingColumn(c.id)
+                            resizeStartXRef.current = e.clientX
+                            resizeStartWidthRef.current = getColumnWidth(c.id)
+                          }}
+                          title="Drag to resize column"
+                        />,
+                      ])}
                     </div>
 
                     {filteredLogs.map((l, idx) => (
@@ -840,28 +983,15 @@ function App() {
                         }
                         onClick={() => setSelectedLog(l)}
                       >
-                        <div className="log-col log-col-ts">
-                          {formatTimestamp(l.timestamp, { zone: 'utc' })}
-                        </div>
-                        <div className="log-col log-col-level">
-                          <span
-                            className={`level-badge level-${l.level.toLowerCase()}`}
+                        {visibleLogColumns.flatMap((c) => [
+                          <div
+                            key={`${c.id}-val`}
+                            className={`log-col log-col-${c.id}`}
                           >
-                            {l.level.replace('LOG_LEVEL_', '')}
-                          </span>
-                        </div>
-                        <div className="log-col log-col-topic">
-                          {l.topic}
-                        </div>
-                        <div className="log-col log-col-host">
-                          {l.service}
-                        </div>
-                        <div className="log-col log-col-type">
-                          {l.type}
-                        </div>
-                        <div className="log-col log-col-summary">
-                          {l.summary}
-                        </div>
+                            {getLogColumnValue(l, c.id)}
+                          </div>,
+                          <div key={`${c.id}-gap`} className="log-col-resize-gap" aria-hidden />,
+                        ])}
                       </div>
                     ))}
                   </div>

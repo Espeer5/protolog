@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { LogDTO, TopicsResponse } from './types'
-import { formatTimestamp } from './utils/time'
+import { formatTimestamp, toDatetimeLocalValue } from './utils/time'
 import './App.css'
 
 type StatusState =
@@ -29,11 +29,11 @@ function App() {
   const [startTime, setStartTime] = useState<string>(() => {
     // default: last 15 minutes
     const d = new Date(Date.now() - 15 * 60 * 1000)
-    return d.toISOString().slice(0, 19) // "YYYY-MM-DDTHH:MM:SS" for datetime-local
+    return toDatetimeLocalValue(d)
   })
   const [endTime, setEndTime] = useState<string>(() => {
     const d = new Date()
-    return d.toISOString().slice(0, 19)
+    return toDatetimeLocalValue(d)
   })
   const [historyCursor, setHistoryCursor] = useState<string>('')
   const [historyLoading, setHistoryLoading] = useState(false)

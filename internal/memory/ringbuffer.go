@@ -84,6 +84,25 @@ func (r *RingBuffer) Recent(max int) []*logging.LogEnvelope {
 	return out
 }
 
+// RecentFiltered returns up to max most recent envelopes with level >= minLevel, newest-first.
+func (r *RingBuffer) RecentFiltered(max int, minLevel int32) []*logging.LogEnvelope {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	if r.count == 0 {
+		return nil
+	}
+
+	out := make([]*logging.LogEnvelope, 0, max)
+	for i := 0; i < r.count && len(out) < max; i++ {
+		idx := (r.start + r.count - 1 - i + r.size) % r.size
+		if int32(r.buf[idx].GetLevel()) >= minLevel {
+			out = append(out, r.buf[idx])
+		}
+	}
+	return out
+}
+
 // TopicBuffers manages ring buffers per topic.
 type TopicBuffers struct {
 	mu     sync.RWMutex
@@ -133,6 +152,17 @@ func (tb *TopicBuffers) Recent(topic string, max int) []*logging.LogEnvelope {
 		return nil
 	}
 	return rb.Recent(max)
+}
+
+// RecentFiltered returns up to max most recent envelopes for a topic with level >= minLevel.
+func (tb *TopicBuffers) RecentFiltered(topic string, max int, minLevel int32) []*logging.LogEnvelope {
+	tb.mu.RLock()
+	rb, ok := tb.topics[topic]
+	tb.mu.RUnlock()
+	if !ok {
+		return nil
+	}
+	return rb.RecentFiltered(max, minLevel)
 }
 
 // Topics returns the list of topics currently seen in memory.

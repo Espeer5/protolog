@@ -238,7 +238,25 @@ func startHTTPServer(httpAddr string, buffers *memory.TopicBuffers, h *hub,
 			}
 		}
 
-		envs := buffers.Recent(topic, limit)
+		// Optional level filter: accepts "INFO", "WARN", "ERROR" or numeric 1-5
+		var envs []*logging.LogEnvelope
+		levelStr := r.URL.Query().Get("level")
+		if levelStr != "" {
+			minLevel := int32(0)
+			if n, err := strconv.Atoi(levelStr); err == nil {
+				minLevel = int32(n)
+			} else if v, ok := logging.LogLevel_value[levelStr]; ok {
+				minLevel = v
+			} else {
+				key := "LOG_LEVEL_" + strings.ToUpper(levelStr)
+				if v, ok := logging.LogLevel_value[key]; ok {
+					minLevel = v
+				}
+			}
+			envs = buffers.RecentFiltered(topic, limit, minLevel)
+		} else {
+			envs = buffers.Recent(topic, limit)
+		}
 		out := make([]logDTO, 0, len(envs))
 		for _, e := range envs {
 			out = append(out, envToDTO(e))

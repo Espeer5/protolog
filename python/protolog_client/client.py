@@ -145,7 +145,9 @@ class ProtologClient:
         """
         with self._lock:
             if self._closed:
-                raise RuntimeError("ProtologClient is closed")
+                # Shutdown races (e.g. source WS thread vs NimbusCommApp.shutdown) would
+                # otherwise raise and mask the real error.
+                return
 
             env = log_envelope_pb2.LogEnvelope()
 
